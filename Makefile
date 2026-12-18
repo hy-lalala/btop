@@ -317,6 +317,7 @@ help:
 	@printf "usage: make [argument]\n\n"
 	@printf "arguments:\n"
 	@printf "  all          Compile btop (default argument)\n"
+	@printf "  test         Compile and run unit tests\n"
 	@printf "  clean        Remove built objects\n"
 	@printf "  distclean    Remove built objects and binaries\n"
 	@printf "  install      Install btop++ to \$$PREFIX ($(PREFIX))\n"
@@ -481,5 +482,14 @@ $(BUILDDIR)/%.c.o: $(SRCDIR)/$(PLATFORM_DIR)/intel_gpu_top/%.c | directories
 	@$(call green,$$($(PROGRESS))%$(call CUR_LEFT,10)$(call CUR_RIGHT,5)-> $(call file_with_size,$@,$(call CUR_LEFT,100)$(call CUR_RIGHT,38)) $(GREEN)($(WHITE)$(call step_duration,$$TSTAMP)$(GREEN)))
 
 
+TEST_OBJECTS := $(filter-out $(BUILDDIR)/main.$(OBJEXT),$(OBJECTS))
+TEST_BIN := $(BUILDDIR)/btop_alerts_test
+
+.ONESHELL:
+test: $(TEST_OBJECTS) | rocm_smi directories config.h
+	@$(QUIET) || $(call green,Building and running alerts unit tests,...,\n)
+	@$(CXX) $(CXXFLAGS) $(INC) -DBTOP_STANDALONE_TEST tests/alerts.cpp $(TEST_OBJECTS) -o $(TEST_BIN) $(LDFLAGS) || exit 1
+	@$(TEST_BIN)
+
 #? Non-File Targets
-.PHONY: all config.h msg help pre
+.PHONY: all config.h msg help pre test

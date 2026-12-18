@@ -256,7 +256,16 @@ namespace Config {
 		{"log_level", 			"#* Set loglevel for \"~/.local/state/btop.log\" levels are: \"ERROR\" \"WARNING\" \"INFO\" \"DEBUG\".\n"
 								"#* The level set includes all lower levels, i.e. \"DEBUG\" will show all logging info."},
 		{"save_config_on_exit",  "#* Automatically save current settings to config file on exit."},
+
+		{"alert_enabled",		"#* Enable CPU, RAM, and GPU usage threshold alerts."},
+
+		{"alert_bell",			"#* Emit a terminal bell (\\a) when a resource alert is triggered (30s cooldown)."},
+
+		{"alert_cpu_threshold",	"#* CPU usage percentage threshold for alerts (1-100, 0 to disable)."},
+
+		{"alert_mem_threshold",	"#* RAM usage percentage threshold for alerts (1-100, 0 to disable)."},
 	#ifdef GPU_SUPPORT
+		{"alert_gpu_threshold",	"#* GPU usage percentage threshold for alerts (1-100, 0 to disable)."},
 
 		{"nvml_measure_pcie_speeds",
 								"#* Measure PCIe throughput on NVIDIA cards, may impact performance on certain cards."},
@@ -382,6 +391,8 @@ namespace Config {
 		{"terminal_sync", true},
 		{"save_config_on_exit", true},
 		{"disable_mouse", false},
+		{"alert_enabled", true},
+		{"alert_bell", true},
 	};
 	std::unordered_map<std::string_view, bool> boolsTmp;
 
@@ -399,6 +410,9 @@ namespace Config {
 		{"proc_selected", 0},
 		{"proc_last_selected", 0},
 		{"proc_followed", 0},
+		{"alert_cpu_threshold", 90},
+		{"alert_mem_threshold", 90},
+		{"alert_gpu_threshold", 90},
 	};
 	std::unordered_map<std::string_view, int> intsTmp;
 
@@ -563,7 +577,12 @@ namespace Config {
 	bool intValid(const std::string_view name, const string& value) {
 		int i_value;
 		try {
-			i_value = stoi(value);
+			std::size_t pos = 0;
+			i_value = stoi(value, &pos);
+			if (pos != value.size()) {
+				validError = "Invalid numerical value!";
+				return false;
+			}
 		}
 		catch (const std::invalid_argument&) {
 			validError = "Invalid numerical value!";
@@ -589,6 +608,15 @@ namespace Config {
 
 		else if (name == "proc_tree_auto_collapse" and i_value > 10000)
 			validError = "Config value proc_tree_auto_collapse set too high (>10000).";
+
+		else if (is_in(name, "alert_cpu_threshold", "alert_mem_threshold", "alert_gpu_threshold")) {
+			if (i_value < 0)
+				validError = fmt::format("Config value {} must be >= 0 (0 to disable).", name);
+			else if (i_value > 100)
+				validError = fmt::format("Config value {} set too high (>100).", name);
+			else
+				return true;
+		}
 
 		else
 			return true;
