@@ -28,6 +28,7 @@ tab-size = 4
 
 #include <fmt/format.h>
 
+#include "btop_alerts.hpp"
 #include "btop_config.hpp"
 #include "btop_draw.hpp"
 #include "btop_input.hpp"
@@ -52,6 +53,116 @@ using std::views::iota;
 
 using namespace Tools;
 using namespace std::literals; // for operator""s
+
+namespace {
+	void draw_alert_badge(
+		string& out,
+		int& old_badge_len,
+		bool force_redraw,
+		int bottom_y,
+		int x,
+		int max_content,
+		const string& box_color,
+		std::string_view metric_label,
+		bool triggered,
+		const Alerts::MetricSnapshot& snap
+	) {
+		if (force_redraw) old_badge_len = 0;
+
+		int new_badge_len = 0;
+		if (triggered and max_content >= 6) {
+			const string content = uresize(fmt::format("! {} {}%>={}%", metric_label, snap.value.value_or(0), snap.threshold), static_cast<size_t>(max_content));
+			new_badge_len = static_cast<int>(ulen(content)) + 2;
+			out += Mv::to(bottom_y, x + 2) + box_color + Symbols::title_left_down
+				+ Theme::c("selected_bg") + Theme::c("selected_fg") + Fx::b + content
+				+ Fx::reset + box_color + Symbols::title_right_down;
+		}
+		if (not force_redraw and old_badge_len > new_badge_len) {
+			out += Mv::to(bottom_y, x + 2 + new_badge_len) + Fx::ub + box_color + Symbols::h_line * (old_badge_len - new_badge_len);
+		}
+		old_badge_len = new_badge_len;
+	}
+
+	void draw_cpu_alert_pill(
+		string& out,
+		bool force_redraw,
+		int x,
+		int y,
+		int width,
+		int height,
+		int bat_pos,
+		bool cpu_bottom,
+		const string& box_color
+	) {
+		static int old_pill_len = 0;
+		static int old_pill_y = 0;
+		const int alert_y = (cpu_bottom ? y : y + height - 1);
+		const string& pill_left = (cpu_bottom ? Symbols::title_left : Symbols::title_left_down);
+		const string& pill_right = (cpu_bottom ? Symbols::title_right : Symbols::title_right_down);
+		const int max_pill_width = max(0, (cpu_bottom and bat_pos > x + 2) ? min(width - 4, bat_pos - (x + 2) - 1) : (width - 4));
+
+		if (force_redraw or old_pill_y != alert_y) {
+			old_pill_len = 0;
+			old_pill_y = alert_y;
+		}
+
+		const auto snaps = Alerts::all_snapshots();
+		const bool any_enabled = Config::getB("alert_enabled") and std::ranges::any_of(snaps, [](const Alerts::MetricSnapshot& s) {
+			return s.state != Alerts::AlertState::Disabled;
+		});
+
+		int new_pill_len = 0;
+		if (any_enabled and max_pill_width >= 6) {
+			const int max_content = max_pill_width - 2;
+			const bool any_trig = std::ranges::any_of(snaps, [](const Alerts::MetricSnapshot& s) {
+				return s.state == Alerts::AlertState::Triggered;
+			});
+
+			if (any_trig) {
+				string parts;
+				for (std::size_t i = 0; i < 3; ++i) {
+					if (snaps[i].state != Alerts::AlertState::Triggered) continue;
+					if (not parts.empty()) parts += " | ";
+					const string metric_lbl = snaps[i].detail.empty() ? string{Alerts::label(static_cast<Alerts::Metric>(i))} : snaps[i].detail;
+					parts += fmt::format("{} {}%>={}%", metric_lbl, snaps[i].value.value_or(0), snaps[i].threshold);
+				}
+				const string content = uresize("! ALERT: " + parts, static_cast<size_t>(max_content));
+				new_pill_len = static_cast<int>(ulen(content)) + 2;
+				out += Mv::to(alert_y, x + 2) + box_color + pill_left
+					+ Theme::c("selected_bg") + Theme::c("selected_fg") + Fx::b + content
+					+ Fx::reset + box_color + pill_right;
+			}
+			else {
+				string suffix = "lerts:";
+				for (std::size_t i = 0; i < 3; ++i) {
+					if (snaps[i].value.has_value()) {
+						suffix += fmt::format(" {} {}%", Alerts::label(static_cast<Alerts::Metric>(i)), *snaps[i].value);
+					}
+				}
+				if (suffix == "lerts:") {
+					suffix += " OK";
+				}
+				suffix = uresize(suffix, static_cast<size_t>(max_content - 1));
+				new_pill_len = static_cast<int>(ulen(suffix)) + 3;
+				out += Mv::to(alert_y, x + 2) + box_color + pill_left
+					+ Theme::c("hi_fg") + Fx::b + 'A' + Theme::c("title") + suffix
+					+ Fx::ub + box_color + pill_right;
+			}
+
+			if (force_redraw or new_pill_len != old_pill_len or not Input::mouse_mappings.contains("A")) {
+				Input::mouse_mappings["A"] = {alert_y, x + 2, 1, new_pill_len};
+			}
+		}
+		else if (old_pill_len > 0 or Input::mouse_mappings.contains("A")) {
+			Input::mouse_mappings.erase("A");
+		}
+
+		if (not force_redraw and old_pill_len > new_pill_len) {
+			out += Mv::to(alert_y, x + 2 + new_pill_len) + Fx::ub + box_color + Symbols::h_line * (old_pill_len - new_pill_len);
+		}
+		old_pill_len = new_pill_len;
+	}
+}
 namespace rng = std::ranges;
 
 const string Symbols::h_line			= "─";
@@ -555,6 +666,7 @@ namespace Cpu {
 	int gpu_meter_width;
 	bool shown = true, redraw = true, mid_line = false;
 	string box;
+	string alert_box;
 	vector<Draw::Graph> graphs_upper;
 	vector<Draw::Graph> graphs_lower;
 	Draw::Meter cpu_meter;
@@ -603,8 +715,11 @@ namespace Cpu {
 		auto cpu_bottom = Config::getB("cpu_bottom");
 		const auto safe_cpu_temp_max = cpu.temp_max <= 0 ? 90 : cpu.temp_max;
 
-		const string& title_left = Theme::c("cpu_box") + (cpu_bottom ? Symbols::title_left_down : Symbols::title_left);
-		const string& title_right = Theme::c("cpu_box") + (cpu_bottom ? Symbols::title_right_down : Symbols::title_right);
+		const auto cpu_alert_snap = Alerts::snapshot(Alerts::Metric::Cpu);
+		const bool cpu_alert = (cpu_alert_snap.state == Alerts::AlertState::Triggered);
+		const string& cpu_box_color = (cpu_alert ? Theme::c("hi_fg") : Theme::c("cpu_box"));
+		const string title_left = cpu_box_color + (cpu_bottom ? Symbols::title_left_down : Symbols::title_left);
+		const string title_right = cpu_box_color + (cpu_bottom ? Symbols::title_right_down : Symbols::title_right);
 		static int bat_pos = 0, bat_len = 0;
 		if (safeVal(cpu.cpu_percent, "total"s).empty()
 			or safeVal(cpu.core_percent, 0).empty()
@@ -621,7 +736,7 @@ namespace Cpu {
 			const int button_y = cpu_bottom ? y + height - 1 : y;
 			const bool is_proc_focused = (Config::getB("follow_process") and Config::getI("followed_pid") == Config::getI("detailed_pid")) or Config::getI("proc_selected") > 0;
 			const bool is_proc_focused_and_in_tree = is_proc_focused and Config::getB("proc_tree");
-			out += box;
+			out += (cpu_alert ? alert_box : box);
 
 			//? Buttons on title
 			out += Mv::to(button_y, x + 10) + title_left + Theme::c("hi_fg") + Fx::b + 'm' + Theme::c("title") + "enu" + Fx::ub + title_right;
@@ -738,7 +853,7 @@ namespace Cpu {
 			cpu_meter = Draw::Meter{cpu_meter_width, "cpu"};
 
 			if (mid_line) {
-				out += Mv::to(y + graph_up_height + 1, x) + Fx::ub + Theme::c("cpu_box") + Symbols::div_left + Theme::c("div_line")
+				out += Mv::to(y + graph_up_height + 1, x) + Fx::ub + cpu_box_color + Symbols::div_left + Theme::c("div_line")
 					+ Symbols::h_line * (width - b_width - 2) + Symbols::div_right
 					+ Mv::to(y + graph_up_height + 1, x + ((width - b_width) / 2) - ((graph_up_field.size() + graph_lo_field.size()) / 2) - 4)
 					+ Theme::c("main_fg") + graph_up_field + Mv::r(1) + "▲▼" + Mv::r(1) + graph_lo_field;
@@ -872,8 +987,10 @@ namespace Cpu {
 					+ Symbols::h_line * ((freq_range ? 17 : 7) - cpuHz.size())
 					+ Symbols::title_left + Fx::b + Theme::c("title") + cpuHz + Fx::ub + Theme::c("div_line") + Symbols::title_right;
 
-			out += Mv::to(b_y + 1, b_x + 1) + Theme::c("main_fg") + Fx::b + "CPU " + cpu_meter(safeVal(cpu.cpu_percent, "total"s).back())
-				+ Theme::g("cpu").at(clamp(safeVal(cpu.cpu_percent, "total"s).back(), 0ll, 100ll)) + rjust(to_string(safeVal(cpu.cpu_percent, "total"s).back()), 4) + Theme::c("main_fg") + '%';
+			const string& cpu_lbl_color = (cpu_alert ? Theme::c("hi_fg") : Theme::c("main_fg"));
+			const string cpu_pct_color = (cpu_alert ? Theme::c("hi_fg") + Fx::b : Theme::g("cpu").at(clamp(safeVal(cpu.cpu_percent, "total"s).back(), 0ll, 100ll)));
+			out += Mv::to(b_y + 1, b_x + 1) + cpu_lbl_color + Fx::b + "CPU " + cpu_meter(safeVal(cpu.cpu_percent, "total"s).back())
+				+ cpu_pct_color + rjust(to_string(safeVal(cpu.cpu_percent, "total"s).back()), 4) + cpu_lbl_color + '%' + (cpu_alert ? Fx::ub : "");
 			if (show_temps) {
 				const auto [temp, unit] = celsius_to(safeVal(cpu.temp, 0).back(), temp_scale);
 				const auto temp_color = Theme::g("temp").at(clamp(safeVal(cpu.temp, 0).back() * 100 / safe_cpu_temp_max, 0ll, 100ll));
@@ -1020,6 +1137,8 @@ namespace Cpu {
 		}
 	#endif
 
+		draw_cpu_alert_pill(out, redraw, x, y, width, height, bat_pos, cpu_bottom, cpu_box_color);
+
 		redraw = false;
 		return out + Fx::reset;
 	}
@@ -1046,6 +1165,7 @@ namespace Gpu {
 	vector<Draw::Meter> pwr_meter_vec = {};
 	vector<Draw::Meter> enc_meter_vec = {};
 	vector<string> box = {};
+	vector<string> alert_box = {};
 
     string draw(const gpu_info& gpu, unsigned long index, bool force_redraw, bool data_same) {
 		if (Runner::stopping) return "";
@@ -1071,13 +1191,16 @@ namespace Gpu {
 		auto& graph_symbol = (tty_mode ? "tty" : Config::getS("graph_symbol_gpu"));
 		auto& graph_bg = Symbols::graph_symbols.at((graph_symbol == "default" ? Config::getS("graph_symbol") + "_up" : graph_symbol + "_up")).at(6);
         auto single_graph = !Config::getB("gpu_mirror_graph");
+		const auto gpu_alert_snap = Alerts::snapshot(Alerts::Metric::Gpu);
+		const bool gpu_alert = (gpu_alert_snap.state == Alerts::AlertState::Triggered);
+		const string& gpu_box_color = (gpu_alert ? Theme::c("hi_fg") : Theme::c("cpu_box"));
 		string out;
 		int height = gpu_b_height_offsets[index] + 4;
 		out.reserve(width * height);
 
 		//* Redraw elements not needed to be updated every cycle
 		if (redraw[index]) {
-			out += box[index];
+			out += (gpu_alert ? alert_box[index] : box[index]);
 
 			graph_up_height = single_graph ? b_height_vec[index] : (b_height_vec[index] + 1) / 2;
 			int graph_low_height = single_graph ? 0 : b_height_vec[index] - graph_up_height;
@@ -1116,8 +1239,10 @@ namespace Gpu {
 			if (not single_graph)
 				out += Mv::to(y + rows_used + graph_up_height, x + 1) + graph_lower(safeVal(gpu.gpu_percent, "gpu-totals"s), (data_same or redraw[index]));
 
-			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "GPU " + gpu_meter(safeVal(gpu.gpu_percent, "gpu-totals"s).back())
-				+ Theme::g("cpu").at(clamp(safeVal(gpu.gpu_percent, "gpu-totals"s).back(), 0ll, 100ll)) + rjust(to_string(safeVal(gpu.gpu_percent, "gpu-totals"s).back()), 5) + Theme::c("main_fg") + '%';
+			const string& gpu_lbl_color = (gpu_alert ? Theme::c("hi_fg") : Theme::c("main_fg"));
+			const string gpu_pct_color = (gpu_alert ? Theme::c("hi_fg") + Fx::b : Theme::g("cpu").at(clamp(safeVal(gpu.gpu_percent, "gpu-totals"s).back(), 0ll, 100ll)));
+			out += Mv::to(b_y + rows_used, b_x + 1) + gpu_lbl_color + Fx::b + "GPU " + gpu_meter(safeVal(gpu.gpu_percent, "gpu-totals"s).back())
+				+ gpu_pct_color + rjust(to_string(safeVal(gpu.gpu_percent, "gpu-totals"s).back()), 5) + gpu_lbl_color + '%' + (gpu_alert ? Fx::ub : "");
 
 			//? Temperature graph, I assume the device supports utilization if it supports temperature
 			if (show_temps) {
@@ -1212,6 +1337,12 @@ namespace Gpu {
 				+ Symbols::title_left_down + Theme::c("title") + Fx::b + rx_string + Fx::ub + Theme::c("div_line") + Symbols::title_right_down + Symbols::round_right_down;
 		}
 
+		{
+			static vector<int> old_badge_len;
+			if (old_badge_len.size() <= index) old_badge_len.resize(index + 1, 0);
+			draw_alert_badge(out, old_badge_len[index], redraw[index], y + height - 1, x, max(0, width - 6), gpu_box_color, "GPU", gpu_alert, gpu_alert_snap);
+		}
+
 		redraw[index] = false;
 		return out + Fx::reset;
 	}
@@ -1228,6 +1359,7 @@ namespace Mem {
 	int disks_io_half = 0;
 	bool shown = true, redraw = true;
 	string box;
+	string alert_box;
 	std::unordered_map<string, Draw::Meter> mem_meters;
 	std::unordered_map<string, Draw::Graph> mem_graphs;
 	std::unordered_map<string, Draw::Meter> disk_meters_used;
@@ -1248,12 +1380,15 @@ namespace Mem {
 		auto& graph_symbol = (tty_mode ? "tty" : Config::getS("graph_symbol_mem"));
 		auto& graph_bg = Symbols::graph_symbols.at((graph_symbol == "default" ? Config::getS("graph_symbol") + "_up" : graph_symbol + "_up")).at(6);
 		auto totalMem = Mem::get_totalMem();
+		const auto mem_alert_snap = Alerts::snapshot(Alerts::Metric::Mem);
+		const bool mem_alert = (mem_alert_snap.state == Alerts::AlertState::Triggered);
+		const string& mem_box_color = (mem_alert ? Theme::c("hi_fg") : Theme::c("mem_box"));
 		string out;
 		out.reserve(height * width);
 
 		//* Redraw elements not needed to be updated every cycle
 		if (redraw) {
-			out += box;
+			out += (mem_alert ? alert_box : box);
 			mem_meters.clear();
 			mem_graphs.clear();
 			disk_meters_free.clear();
@@ -1335,8 +1470,8 @@ namespace Mem {
 						disk_meters_free[name] = Draw::Meter{disk_meter, "free"};
 				}
 
-				out += Mv::to(y, x + width - 6) + Fx::ub + Theme::c("mem_box") + Symbols::title_left + (io_mode ? Fx::b : "") + Theme::c("hi_fg")
-				+ 'i' + Theme::c("title") + 'o' + Fx::ub + Theme::c("mem_box") + Symbols::title_right;
+				out += Mv::to(y, x + width - 6) + Fx::ub + mem_box_color + Symbols::title_left + (io_mode ? Fx::b : "") + Theme::c("hi_fg")
+				+ 'i' + Theme::c("title") + 'o' + Fx::ub + mem_box_color + Symbols::title_right;
 				Input::mouse_mappings["i"] = {y, x + width - 5, 1, 2};
 			}
 
@@ -1344,8 +1479,8 @@ namespace Mem {
 
 		//? Mem and swap
 		int cx = 1, cy = 1;
-		string divider = (graph_height > 0 ? Mv::l(2) + Theme::c("mem_box") + Symbols::div_left + Theme::c("div_line") + Symbols::h_line * (mem_width - 1)
-						+ (show_disks ? "" : Theme::c("mem_box")) + Symbols::div_right + Mv::l(mem_width - 1) + Theme::c("main_fg") : "");
+		string divider = (graph_height > 0 ? Mv::l(2) + mem_box_color + Symbols::div_left + Theme::c("div_line") + Symbols::h_line * (mem_width - 1)
+						+ (show_disks ? "" : mem_box_color) + Symbols::div_right + Mv::l(mem_width - 1) + Theme::c("main_fg") : "");
 		string up = (graph_height >= 2 ? Mv::l(mem_width - 2) + Mv::u(graph_height - 1) : "");
 		bool big_mem = mem_width > 21;
 
@@ -1376,15 +1511,24 @@ namespace Mem {
 				use_graphs and mem_graphs.contains(name) ? mem_graphs.at(name)(safeVal(mem.percent, name), redraw or data_same)
 				: mem_meters.contains(name) ? mem_meters.at(name)(safeVal(mem.percent, name).back())
 				: "");
+			const bool highlight_used = (mem_alert and name == "used");
+			const string label_text = (mem_size > 2) ? (title.substr(0, big_mem ? 10 : 5) + ":") : ljust(title, (mem_size > 1 ? 5 : 1));
+			const string styled_label = highlight_used
+				? (Theme::c("hi_fg") + Fx::b + label_text + Fx::ub + Theme::c("main_fg"))
+				: label_text;
 			if (mem_size > 2) {
-				out += Mv::to(y+1+cy, x+1+cx) + divider + title.substr(0, big_mem ? 10 : 5) + ":"
+				const string pct_text = rjust(to_string(safeVal(mem.percent, name).back()) + "%", 4);
+				const string styled_pct = highlight_used
+					? (Theme::c("hi_fg") + Fx::b + pct_text + Fx::ub + Theme::c("main_fg"))
+					: pct_text;
+				out += Mv::to(y+1+cy, x+1+cx) + divider + styled_label
 					+ Mv::to(y+1+cy, x+cx + mem_width - 2 - humanized.size()) + (divider.empty() ? Mv::l(offset) + string(" ") * offset + humanized : trans(humanized))
-					+ Mv::to(y+2+cy, x+cx + (graph_height >= 2 ? 0 : 1)) + graphics + up + rjust(to_string(safeVal(mem.percent, name).back()) + "%", 4);
+					+ Mv::to(y+2+cy, x+cx + (graph_height >= 2 ? 0 : 1)) + graphics + up + styled_pct;
 				cy += (graph_height == 0 ? 2 : graph_height + 1);
 			}
 			else {
-				out += Mv::to(y+1+cy, x+1+cx) + ljust(title, (mem_size > 1 ? 5 : 1)) + (graph_height >= 2 ? "" : " ")
-					+ graphics + Theme::c("title") + rjust(humanized, (mem_size > 1 ? 9 : 7));
+				out += Mv::to(y+1+cy, x+1+cx) + styled_label + (graph_height >= 2 ? "" : " ")
+					+ graphics + (highlight_used ? Theme::c("hi_fg") + Fx::b : Theme::c("title")) + rjust(humanized, (mem_size > 1 ? 9 : 7)) + (highlight_used ? Fx::ub : "");
 				cy += (graph_height == 0 ? 1 : graph_height);
 			}
 		}
@@ -1396,7 +1540,7 @@ namespace Mem {
 			const auto& disks = mem.disks;
 			cx = mem_width; cy = 0;
 			bool big_disk = disks_width >= 25;
-			divider = Mv::l(1) + Theme::c("div_line") + Symbols::div_left + Symbols::h_line * disks_width + Theme::c("mem_box") + Fx::ub + Symbols::div_right + Mv::l(disks_width);
+			divider = Mv::l(1) + Theme::c("div_line") + Symbols::div_left + Symbols::h_line * disks_width + mem_box_color + Fx::ub + Symbols::div_right + Mv::l(disks_width);
 			const string hu_div = Theme::c("div_line") + Symbols::h_line + Theme::c("main_fg");
 			if (io_mode) {
 				for (const auto& mount : mem.disks_order) {
@@ -1477,6 +1621,11 @@ namespace Mem {
 				}
 			}
 			if (cy < height - 2) out += Mv::to(y+1+cy, x+1+cx) + divider;
+		}
+
+		{
+			static int old_badge_len = 0;
+			draw_alert_badge(out, old_badge_len, redraw, y + height - 1, x, max(0, mem_width - 6), mem_box_color, "RAM", mem_alert, mem_alert_snap);
 		}
 
 		redraw = false;
@@ -2254,8 +2403,10 @@ namespace Draw {
 		auto proc_left = Config::getB("proc_left");
 
 		Cpu::box.clear();
+		Cpu::alert_box.clear();
 
 		Mem::box.clear();
+		Mem::alert_box.clear();
 		Net::box.clear();
 		Proc::box.clear();
 		Global::clock.clear();
@@ -2279,6 +2430,7 @@ namespace Draw {
 		Cpu::shown = boxes.contains("cpu");
 	#ifdef GPU_SUPPORT
 		Gpu::box.clear();
+		Gpu::alert_box.clear();
 		Gpu::width = 0;
 		Gpu::shown_panels.clear();
 		if (Gpu::count > 0) {
@@ -2360,8 +2512,6 @@ namespace Draw {
 			b_x = x + width - b_width - 1;
 			b_y = y + ceil((double)(height - 2) / 2) - ceil((double)b_height / 2) + 1;
 
-			box = createBox(x, y, width, height, Theme::c("cpu_box"), true, (cpu_bottom ? "" : "cpu"), (cpu_bottom ? "cpu" : ""), 1);
-
 			auto& custom = Config::getS("custom_cpu_name");
 			static const bool hasCpuHz = not Cpu::get_cpuHz().empty();
 		#ifdef __linux__
@@ -2373,7 +2523,12 @@ namespace Draw {
 					(custom.empty() ? Cpu::cpuName : custom),
 					b_width - (Config::getB("show_cpu_freq") and hasCpuHz ? (freq_range ? 24 : 14) : 5)
 			);
-			box += createBox(b_x, b_y, b_width, b_height, "", false, cpu_title);
+			const string inner_box = createBox(b_x, b_y, b_width, b_height, "", false, cpu_title);
+			const auto build_cpu_box = [&](const string& border_color) {
+				return createBox(x, y, width, height, border_color, true, (cpu_bottom ? "" : "cpu"), (cpu_bottom ? "cpu" : ""), 1) + inner_box;
+			};
+			box = build_cpu_box(Theme::c("cpu_box"));
+			alert_box = build_cpu_box(Theme::c("hi_fg"));
 		}
 
 	#ifdef GPU_SUPPORT
@@ -2384,6 +2539,7 @@ namespace Draw {
 			b_x_vec.resize(shown); b_y_vec.resize(shown);
 			b_height_vec.resize(shown);
 			box.resize(shown);
+			alert_box.resize(shown);
 			graph_upper_vec.resize(shown); graph_lower_vec.resize(shown);
 			temp_graph_vec.resize(shown);
 			mem_used_graph_vec.resize(shown); mem_util_graph_vec.resize(shown);
@@ -2410,7 +2566,6 @@ namespace Draw {
 				height += (height+Cpu::height == Term::height-1);
 				height = max(height, b_height_vec[i] + 2);
 				x_vec[i] = 1; y_vec[i] = 1 + total_height + (not Config::getB("cpu_bottom"))*Cpu::shown*Cpu::height;
-				box[i] = createBox(x_vec[i], y_vec[i], width, height, Theme::c("cpu_box"), true, std::string("gpu") + (char)(shown_panels[i]+'0'), "", (shown_panels[i]+5)%10); // TODO gpu_box
 				b_width = clamp(width/2, min_width, 65);
 				total_height += height;
 
@@ -2421,7 +2576,12 @@ namespace Draw {
 				string name = Config::getS(std::string("custom_gpu_name") + (char)(shown_panels[i]+'0'));
 				if (name.empty()) name = gpu_names[shown_panels[i]];
 
-				box[i] += createBox(b_x_vec[i], b_y_vec[i], b_width, b_height_vec[i], "", false, name.substr(0, b_width-5));
+				const string inner_box = createBox(b_x_vec[i], b_y_vec[i], b_width, b_height_vec[i], "", false, name.substr(0, b_width-5));
+				const auto build_gpu_box = [&](const string& border_color) {
+					return createBox(x_vec[i], y_vec[i], width, height, border_color, true, std::string("gpu") + (char)(shown_panels[i]+'0'), "", (shown_panels[i]+5)%10) + inner_box;
+				};
+				box[i] = build_gpu_box(Theme::c("cpu_box")); // TODO gpu_box
+				alert_box[i] = build_gpu_box(Theme::c("hi_fg"));
 				b_height_vec[i] = height - 2;
 			}
 		}
@@ -2484,15 +2644,20 @@ namespace Draw {
 				if (disks_width < 25) disk_meter += 14;
 			}
 
-			box = createBox(x, y, width, height, Theme::c("mem_box"), true, "mem", "", 2);
-			box += Mv::to(y, (show_disks ? divider + 2 : x + width - 9)) + Theme::c("mem_box") + Symbols::title_left + (show_disks ? Fx::b : "")
-				+ Theme::c("hi_fg") + 'd' + Theme::c("title") + "isks" + Fx::ub + Theme::c("mem_box") + Symbols::title_right;
+			const auto build_mem_box = [&](const string& border_color) {
+				string out = createBox(x, y, width, height, border_color, true, "mem", "", 2);
+				out += Mv::to(y, (show_disks ? divider + 2 : x + width - 9)) + border_color + Symbols::title_left + (show_disks ? Fx::b : "")
+					+ Theme::c("hi_fg") + 'd' + Theme::c("title") + "isks" + Fx::ub + border_color + Symbols::title_right;
+				if (show_disks) {
+					out += Mv::to(y, divider) + border_color + Symbols::div_up + Mv::to(y + height - 1, divider) + Symbols::div_down + Theme::c("div_line");
+					for (auto i : iota(1, height - 1))
+						out += Mv::to(y + i, divider) + Symbols::v_line;
+				}
+				return out;
+			};
+			box = build_mem_box(Theme::c("mem_box"));
+			alert_box = build_mem_box(Theme::c("hi_fg"));
 			Input::mouse_mappings["d"] = {y, (show_disks ? divider + 3 : x + width - 8), 1, 5};
-			if (show_disks) {
-				box += Mv::to(y, divider) + Symbols::div_up + Mv::to(y + height - 1, divider) + Symbols::div_down + Theme::c("div_line");
-				for (auto i : iota(1, height - 1))
-					box += Mv::to(y + i, divider) + Symbols::v_line;
-			}
 		}
 
 		//* Calculate and draw net box outlines
