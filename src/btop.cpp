@@ -60,6 +60,7 @@ tab-size = 4
 #include <fmt/core.h>
 #include <fmt/ostream.h>
 
+#include "btop_alerts.hpp"
 #include "btop_cli.hpp"
 #include "btop_config.hpp"
 #include "btop_draw.hpp"
@@ -451,6 +452,67 @@ namespace Runner {
 		}
 	}
 
+	static Alerts::EvalResult evaluate_resource_alerts(
+		const Cpu::cpu_info* cpu_ptr,
+		const Mem::mem_info* mem_ptr
+	#ifdef GPU_SUPPORT
+		, const vector<Gpu::gpu_info>& gpus_ref
+	#endif
+	) {
+		std::array<Alerts::MetricReading, 3> readings{};
+		if (cpu_ptr != nullptr) {
+			if (const auto it = cpu_ptr->cpu_percent.find("total"); it != cpu_ptr->cpu_percent.end() and not it->second.empty()) {
+				readings[std::to_underlying(Alerts::Metric::Cpu)].percent = static_cast<int>(it->second.back());
+			}
+		}
+		if (mem_ptr != nullptr) {
+			if (const auto it = mem_ptr->percent.find("used"); it != mem_ptr->percent.end() and not it->second.empty()) {
+				readings[std::to_underlying(Alerts::Metric::Mem)].percent = static_cast<int>(it->second.back());
+			}
+		}
+	#ifdef GPU_SUPPORT
+		if (not gpus_ref.empty()) {
+			std::optional<int> max_gpu;
+			size_t max_idx = 0;
+			for (size_t idx = 0; idx < gpus_ref.size(); ++idx) {
+				const auto& gpu = gpus_ref[idx];
+				if (not gpu.supported_functions.gpu_utilization) continue;
+				const auto it = gpu.gpu_percent.find("gpu-totals");
+				if (it == gpu.gpu_percent.end() or it->second.empty()) continue;
+				const int pct = static_cast<int>(it->second.back());
+				if (not max_gpu.has_value() or pct > *max_gpu) {
+					max_gpu = pct;
+					max_idx = idx;
+				}
+			}
+			if (max_gpu.has_value()) {
+				readings[std::to_underlying(Alerts::Metric::Gpu)].percent = *max_gpu;
+				if (gpus_ref.size() > 1) {
+					readings[std::to_underlying(Alerts::Metric::Gpu)].detail = "GPU" + to_string(max_idx);
+				}
+			}
+		}
+	#endif
+
+		auto alert_res = Alerts::update(readings, time_ms());
+		for (const auto& tr : alert_res.transitions) {
+			switch (tr.metric) {
+				case Alerts::Metric::Cpu:
+					Cpu::redraw = true;
+					break;
+				case Alerts::Metric::Mem:
+					Mem::redraw = true;
+					break;
+				case Alerts::Metric::Gpu:
+				#ifdef GPU_SUPPORT
+					std::ranges::fill(Gpu::redraw, true);
+				#endif
+					break;
+			}
+		}
+		return alert_res;
+	}
+
 	//? ------------------------------- Secondary thread: async launcher and drawing ----------------------------------
 	static void * _runner(void *) {
 		//? Block some signals in this thread to avoid deadlock from any signal handlers trying to stop this thread
@@ -503,6 +565,7 @@ namespace Runner {
 			}
 
 			output.clear();
+			Alerts::EvalResult alert_res{};
 
 			//* Run collection and draw functions for all boxes
 			try {
@@ -514,6 +577,7 @@ namespace Runner {
 					or Config::getS("cpu_graph_upper").starts_with("gpu-")
 					or (Gpu::shown == 0 and Config::getS("show_gpu_info") != "Off")
 				);
+				const bool gpu_for_alerts = Config::getB("alert_enabled") and Config::getI("alert_gpu_threshold") > 0 and Gpu::count > 0;
 
 				vector<unsigned int> gpu_panels = {};
 				for (auto& box : conf.boxes)
@@ -521,7 +585,7 @@ namespace Runner {
 						gpu_panels.push_back(box.back()-'0');
 
 				vector<Gpu::gpu_info> gpus;
-				if (gpu_in_cpu_panel or not gpu_panels.empty()) {
+				if (gpu_in_cpu_panel or not gpu_panels.empty() or gpu_for_alerts) {
 					if (Global::debug) debug_timer("gpu", collect_begin);
 					gpus = Gpu::collect(conf.no_update);
 					if (Global::debug) debug_timer("gpu", collect_done);
@@ -529,13 +593,16 @@ namespace Runner {
 				auto& gpus_ref = gpus;
 #endif // GPU_SUPPORT
 
-				//? CPU
-				if (v_contains(conf.boxes, "cpu")) {
+				const bool has_cpu = v_contains(conf.boxes, "cpu");
+				const bool has_mem = v_contains(conf.boxes, "mem");
+				Cpu::cpu_info* cpu_ptr = nullptr;
+				Mem::mem_info* mem_ptr = nullptr;
+
+				if (has_cpu) {
 					try {
 						if (Global::debug) debug_timer("cpu", collect_begin);
-
-						//? Start collect
-						auto cpu = Cpu::collect(conf.no_update);
+						cpu_ptr = &Cpu::collect(conf.no_update);
+						if (Global::debug) debug_timer("cpu", collect_done);
 
 						if (coreNum_reset) {
 							coreNum_reset = false;
@@ -544,13 +611,40 @@ namespace Runner {
 							Input::interrupt();
 							continue;
 						}
+					}
+					catch (const std::exception& e) {
+						throw std::runtime_error("Cpu:: -> " + string{e.what()});
+					}
+				}
 
-						if (Global::debug) debug_timer("cpu", draw_begin);
+				if (has_mem) {
+					try {
+						if (Global::debug) debug_timer("mem", collect_begin);
+						mem_ptr = &Mem::collect(conf.no_update);
+						if (Global::debug) debug_timer("mem", collect_done);
+					}
+					catch (const std::exception& e) {
+						throw std::runtime_error("Mem:: -> " + string{e.what()});
+					}
+				}
+
+				alert_res = evaluate_resource_alerts(
+					cpu_ptr,
+					mem_ptr
+				#ifdef GPU_SUPPORT
+					, gpus_ref
+				#endif
+				);
+
+				//? CPU
+				if (cpu_ptr != nullptr) {
+					try {
+						if (Global::debug) debug_timer("cpu", draw_begin_only);
 
 						//? Draw box
 						if (not pause_output) {
 							output += Cpu::draw(
-								cpu,
+								*cpu_ptr,
 #if defined(GPU_SUPPORT)
 								gpus_ref,
 #endif // GPU_SUPPORT
@@ -584,17 +678,12 @@ namespace Runner {
 				}
 			#endif
 				//? MEM
-				if (v_contains(conf.boxes, "mem")) {
+				if (mem_ptr != nullptr) {
 					try {
-						if (Global::debug) debug_timer("mem", collect_begin);
-
-						//? Start collect
-						auto mem = Mem::collect(conf.no_update);
-
-						if (Global::debug) debug_timer("mem", draw_begin);
+						if (Global::debug) debug_timer("mem", draw_begin_only);
 
 						//? Draw box
-						if (not pause_output) output += Mem::draw(mem, conf.force_redraw, conf.no_update);
+						if (not pause_output) output += Mem::draw(*mem_ptr, conf.force_redraw, conf.no_update);
 
 						if (Global::debug) debug_timer("mem", draw_done);
 					}
@@ -690,6 +779,8 @@ namespace Runner {
 				}
 				output += empty_bg;
 			}
+
+			if (alert_res.should_bell) output += '\a';
 
 			//! DEBUG stats -->
 			if (Global::debug and not Menu::active) {

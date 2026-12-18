@@ -236,6 +236,10 @@ namespace Input {
 					Menu::show(Menu::Menus::Options);
 					return;
 				}
+				else if (key == "A") {
+					Menu::show(Menu::Menus::Alerts);
+					return;
+				}
 				else if (key.size() == 1 and isint(key)) {
 					auto intKey = std::atoi(key.data());
 				#ifdef GPU_SUPPORT

@@ -18,6 +18,7 @@ tab-size = 4
 
 #include "btop_menu.hpp"
 
+#include "btop_alerts.hpp"
 #include "btop_config.hpp"
 #include "btop_draw.hpp"
 #include "btop_log.hpp"
@@ -30,6 +31,7 @@ tab-size = 4
 
 #include <array>
 #include <cmath>
+#include <ctime>
 #include <filesystem>
 #include <iostream>
 #include <unordered_map>
@@ -184,6 +186,7 @@ namespace Menu {
 		{"5", "Toggle GPU box."},
 		{"d", "Toggle disks view in MEM box."},
 		{"F2, o", "Shows options."},
+		{"A", "Shows CPU, RAM, GPU alert monitor."},
 		{"F1, ?, h", "Shows this window."},
 		{"ctrl + z", "Sleep program and put in background."},
 		{"ctrl + r", "Reloads config file from disk."},
@@ -407,7 +410,22 @@ namespace Menu {
 				"When this is toggled from True to False",
 				"a save is immediately triggered.",
 				"This way a manual save can be done by",
-				"toggling this setting on and off again."}
+				"toggling this setting on and off again."},
+			{"alert_enabled",
+				"Enable resource threshold alerts.",
+				"",
+				"Monitor CPU, RAM, and GPU usage against",
+				"configured percentage thresholds.",
+				"",
+				"True or False."},
+			{"alert_bell",
+				"Terminal bell on alert trigger.",
+				"",
+				"Emit a terminal bell (\\a) when an alert",
+				"transitions into the Triggered state",
+				"(with a 30s cooldown).",
+				"",
+				"True or False."}
 		},
 		{
 			{"cpu_bottom",
@@ -573,6 +591,14 @@ namespace Menu {
 				"`make setuid` or running with sudo.",
 				"",
 				"True or False."},
+			{"alert_cpu_threshold",
+				"CPU usage alert threshold.",
+				"",
+				"Trigger an alert when total CPU usage",
+				"reaches or exceeds this percentage.",
+				"",
+				"Min value: 0 (disables CPU alert)",
+				"Max value: 100"},
 		},
 	#ifdef GPU_SUPPORT
 		{
@@ -631,6 +657,14 @@ namespace Menu {
 				"Custom gpu5 model name in gpu stats box.",
 				"",
 				"Empty string to disable."},
+			{"alert_gpu_threshold",
+				"GPU usage alert threshold.",
+				"",
+				"Trigger an alert when max GPU usage",
+				"reaches or exceeds this percentage.",
+				"",
+				"Min value: 0 (disables GPU alert)",
+				"Max value: 100"},
 		},
 	#endif
 		{
@@ -759,6 +793,14 @@ namespace Menu {
 				"kernel as used memory.",
 				"",
 				"True or False."},
+			{"alert_mem_threshold",
+				"RAM usage alert threshold.",
+				"",
+				"Trigger an alert when used RAM reaches",
+				"or exceeds this percentage.",
+				"",
+				"Min value: 0 (disables RAM alert)",
+				"Max value: 100"},
 		},
 		{
 			{"graph_symbol_net",
@@ -1418,6 +1460,10 @@ static int optionsMenu(const string& key) {
 				}
 				else if (selPred.test(isInt) and Config::intValid(option, editor.text)) {
 					Config::set(option, stoi(editor.text));
+					if (option.starts_with("alert_")) {
+						recollect = true;
+						screen_redraw = true;
+					}
 				}
 				else
 					warnings = Config::validError;
@@ -1501,8 +1547,13 @@ static int optionsMenu(const string& key) {
 				if (key == "right" or (vim_keys and key == "l")) value += mod;
 				else value -= mod;
 
-				if (Config::intValid(option, to_string(value)))
+				if (Config::intValid(option, to_string(value))) {
 					Config::set(option, static_cast<int>(value));
+					if (option.starts_with("alert_")) {
+						recollect = true;
+						screen_redraw = true;
+					}
+				}
 				else {
 					warnings = Config::validError;
 				}
@@ -1541,6 +1592,10 @@ static int optionsMenu(const string& key) {
 				else if (option == "disable_mouse") {
 					const auto is_mouse_enabled = !Config::getB("disable_mouse");
 					std::cout << (is_mouse_enabled ? Term::mouse_on : Term::mouse_off) << std::flush;
+				}
+				else if (option.starts_with("alert_")) {
+					recollect = true;
+					screen_redraw = true;
 				}
 			}
 			else if (selPred.test(isBrowsable)) {
@@ -1903,6 +1958,138 @@ static int optionsMenu(const string& key) {
 			return Closed;
 	}
 
+	static int alertsMenu(const string& key) {
+		static int y{};
+		static int x{};
+		static int height{};
+
+		int retval = Changed;
+
+		if (redraw) {
+			height = min(static_cast<int>(Term::height) - 7, 20);
+			y = max(1, static_cast<int>(Term::height) / 2 - 3 - height / 2);
+			x = Term::width / 2 - 39;
+			bg = Draw::banner_gen(y, 0, true)
+				+ Draw::createBox(x, y + 6, 78, height, Theme::c("hi_fg"), true, "alerts");
+		}
+		else if (is_in(key, "escape", "q", "A", "enter", "backspace", "mouse_click")) {
+			return Closed;
+		}
+		else if (is_in(key, "e", "E")) {
+			Config::flip("alert_enabled");
+			Config::unlock();
+			Cpu::redraw = true;
+			Mem::redraw = true;
+		#ifdef GPU_SUPPORT
+			std::ranges::fill(Gpu::redraw, true);
+		#endif
+		}
+		else if (is_in(key, "b", "B")) {
+			Config::flip("alert_bell");
+			Config::unlock();
+		}
+		else {
+			retval = NoChange;
+		}
+
+		if (retval == Changed) {
+			const bool enabled = Config::getB("alert_enabled");
+			const bool bell = Config::getB("alert_bell");
+			const auto snaps = Alerts::all_snapshots();
+			const auto hist = Alerts::history();
+			const std::array<int, 3> thresholds = {
+				Config::getI("alert_cpu_threshold"),
+				Config::getI("alert_mem_threshold"),
+				Config::getI("alert_gpu_threshold"),
+			};
+
+			auto& out = Global::overlay;
+			out = bg;
+
+			int cy = y + 7;
+			out += Mv::to(cy, x + 2) + Theme::c("title") + Fx::b + "Alerts: "
+				+ (enabled ? Theme::c("hi_fg") + "ON " : Theme::c("inactive_fg") + "OFF")
+				+ Theme::c("title") + "   Bell: "
+				+ (bell ? Theme::c("hi_fg") + "ON " : Theme::c("inactive_fg") + "OFF")
+				+ Theme::c("main_fg") + Fx::ub + "   [" + Theme::c("hi_fg") + Fx::b + "e" + Fx::ub + Theme::c("main_fg") + "] Toggle alerts"
+				+ "   [" + Theme::c("hi_fg") + Fx::b + "b" + Fx::ub + Theme::c("main_fg") + "] Toggle bell";
+			mouse_mappings["e"] = {cy, x + 28, 1, 17};
+			mouse_mappings["b"] = {cy, x + 48, 1, 15};
+			cy++;
+
+			out += Mv::to(cy++, x) + Theme::c("hi_fg") + Symbols::div_left + Theme::c("div_line")
+				+ Symbols::h_line * 76 + Theme::c("hi_fg") + Symbols::div_right;
+
+			out += Mv::to(cy++, x + 2) + Theme::c("title") + Fx::b
+				+ ljust("Metric", 10) + ljust("Usage", 12) + ljust("Threshold", 14) + ljust("Status", 12) + "Detail" + Fx::ub;
+
+			for (std::size_t i = 0; i < 3; ++i) {
+				const auto metric = static_cast<Alerts::Metric>(i);
+				const auto& snap = snaps[i];
+				const int threshold = thresholds[i];
+				const auto eff_state = (not enabled or threshold <= 0) ? Alerts::AlertState::Disabled : snap.state;
+				const string usage_str = snap.value.has_value() ? fmt::format("{}%", *snap.value) : "--";
+				const string thresh_str = threshold > 0 ? fmt::format("{}%", threshold) : "OFF";
+				const string status_str{Alerts::state_label(eff_state)};
+
+				string status_fmt;
+				if (eff_state == Alerts::AlertState::Triggered) {
+					status_fmt = Theme::c("selected_bg") + Theme::c("selected_fg") + Fx::b + cjust(status_str, 7) + Fx::reset + string(5, ' ');
+				}
+				else if (eff_state == Alerts::AlertState::Normal) {
+					status_fmt = Theme::c("proc_misc") + Fx::b + ljust(status_str, 12) + Fx::ub;
+				}
+				else {
+					status_fmt = Theme::c("inactive_fg") + ljust(status_str, 12);
+				}
+
+				out += Mv::to(cy++, x + 2) + Theme::c("title") + Fx::b + ljust(string{Alerts::label(metric)}, 10)
+					+ Theme::c("main_fg") + Fx::ub + ljust(usage_str, 12)
+					+ ljust(thresh_str, 14)
+					+ status_fmt
+					+ Theme::c("main_fg") + uresize(snap.detail, 26);
+			}
+
+			out += Mv::to(cy++, x) + Theme::c("hi_fg") + Symbols::div_left + Theme::c("div_line")
+				+ Symbols::h_line * 76 + Theme::c("hi_fg") + Symbols::div_right;
+
+			out += Mv::to(cy++, x + 2) + Theme::c("title") + Fx::b + "Recent Transitions:" + Fx::ub;
+
+			const int max_log_row = y + 6 + height - 2;
+			if (hist.empty()) {
+				if (cy < max_log_row) {
+					out += Mv::to(cy++, x + 2) + Theme::c("inactive_fg") + "(no alert transitions recorded yet)";
+				}
+			}
+			else {
+				for (auto it = hist.rbegin(); it != hist.rend() and cy < max_log_row; ++it) {
+					const auto& entry = *it;
+					const auto ts = static_cast<std::time_t>(entry.timestamp_ms / 1000);
+					std::tm tm_buf{};
+					localtime_r(&ts, &tm_buf);
+					char time_buf[16]{};
+					std::strftime(time_buf, sizeof(time_buf), "%H:%M:%S", &tm_buf);
+
+					const string state_col = (entry.state == Alerts::AlertState::Triggered)
+						? Theme::c("hi_fg") + Fx::b
+						: Theme::c("proc_misc") + Fx::b;
+					const string cmp_op = (entry.state == Alerts::AlertState::Triggered) ? ">=" : "<";
+					const string detail_str = entry.detail.empty() ? "" : fmt::format(" ({})", entry.detail);
+					out += Mv::to(cy++, x + 2) + Theme::c("inactive_fg") + '[' + time_buf + "] "
+						+ Theme::c("title") + Fx::b + ljust(string{Alerts::label(entry.metric)}, 4)
+						+ state_col + ljust(string{Alerts::state_label(entry.state)}, 6) + Fx::ub
+						+ Theme::c("main_fg") + uresize(fmt::format("{}% {} {}%{}", entry.value, cmp_op, entry.threshold, detail_str), 50);
+				}
+			}
+
+			out += Mv::to(max_log_row, x + 2) + Theme::c("inactive_fg")
+				+ "Press Esc, q, A, Enter, Backspace, or click outside buttons to close";
+			out += Fx::reset;
+		}
+
+		return (redraw ? Changed : retval);
+	}
+
 	//* Add menus here and update enum Menus in header
 	const auto menuFunc = vector{
 		ref(sizeError),
@@ -1912,9 +2099,10 @@ static int optionsMenu(const string& key) {
 		ref(optionsMenu),
 		ref(helpMenu),
 		ref(reniceMenu),
+		ref(alertsMenu),
 		ref(mainMenu),
 	};
-	bitset<8> menuMask;
+	bitset<9> menuMask;
 
 	void process(const std::string_view key) {
 		if (menuMask.none()) {
@@ -1933,7 +2121,7 @@ static int optionsMenu(const string& key) {
 		if (currentMenu < 0 or not menuMask.test(currentMenu)) {
 			Menu::active = true;
 			redraw = true;
-			if (((menuMask.test(Main) or menuMask.test(Options) or menuMask.test(Help) or menuMask.test(SignalChoose))
+			if (((menuMask.test(Main) or menuMask.test(Options) or menuMask.test(Help) or menuMask.test(SignalChoose) or menuMask.test(Alerts))
 			and (Term::width < 80 or Term::height < 24))
 			or (Term::width < 50 or Term::height < 20)) {
 				menuMask.reset();
